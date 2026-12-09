@@ -1,442 +1,301 @@
-import asyncio
-import gc
-import json
-import math
-import os
-import random
-import re
-import time
-from concurrent.futures import ThreadPoolExecutor
-from bs4 import BeautifulSoup
-from pyrogram import Client, filters
-from pyrogram.enums import ParseMode
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from pyrogram.raw import types
-import requests
+from __future__ import annotations
+import asyncio, json, logging, os, re, sqlite3, tempfile, time, requests
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse, parse_qs
+import httpx
+from yt_dlp import YoutubeDL
 
-# --- CONFIG ---
-API_ID = 33208732
-API_HASH = "28626a3063a8161fc374ce904093c4e0"
-BOT_TOKEN = "BOT TOKEN"
-ADMIN_ID = 8562470788
+TOKEN = "8986816218:AAEjCRVmgUuyyMi7rRLm5ZJbFmvcldmp56s"
+MAX_AUDIO_BYTES = 49_000_000
+DOWNLOAD_TIMEOUT_SECONDS = 45
+USER_DB_PATH = Path(os.environ.get("USER_DB_PATH", "bot_users.sqlite3"))
+SUPPORTED_HOSTS = ("youtube.com","youtu.be","instagram.com","facebook.com","fb.watch",)
+LAST_URLS: dict[int, str] = {}
 
-REQUIRED_CHANNEL = -1004334558910
-CHANNEL_URL = "https://t.me/zexon_Bot_updates"
+def parse_admin_ids() -> set[int]:
+    admin_ids: set[int] = set()
+    for value in os.environ.get("ADMIN_USER_IDS", "").split(","):
+        value = value.strip()
+        if value.lstrip("-").isdigit(): admin_ids.add(int(value))
+    return admin_ids
+ADMIN_USER_IDS = parse_admin_ids()
+logging.basicConfig(format="%(asctime)s | %(levelname)s | %(name)s | %(message)s", level=os.environ.get("LOG_LEVEL", "INFO").upper())
+logger = logging.getLogger("zexon-music-bot")
 
-REACTION_EMOJIS = ["🎉", "🥺", "😅", "⚡", "😊", "🙏", "🔥", "😍", "😘", "😐", "😌", "😃", "😂", "😭", "🙃", "🤭", "🤨", "😈", "👻", "👍"]
+def init_user_store() -> None:
+    with sqlite3.connect(USER_DB_PATH) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT NOT NULL DEFAULT '', first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', language_code TEXT NOT NULL DEFAULT '', first_seen_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, download_count INTEGER NOT NULL DEFAULT 0)")
+def record_user(user: dict[str, Any], download: bool = False) -> None:
+    user_id = user.get("id")
+    if not isinstance(user_id, int): return
+    now = int(time.time())
+    with sqlite3.connect(USER_DB_PATH) as c:
+        c.execute("INSERT INTO users (user_id, username, first_name, last_name, language_code, first_seen_at, last_activity_at, download_count) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE users.username END, first_name=CASE WHEN excluded.first_name<>'' THEN excluded.first_name ELSE users.first_name END, last_name=CASE WHEN excluded.last_name<>'' THEN excluded.last_name ELSE users.last_name END, language_code=CASE WHEN excluded.language_code<>'' THEN excluded.language_code ELSE users.language_code END, last_activity_at=excluded.last_activity_at, download_count=users.download_count+excluded.download_count",
+        (user_id, str(user.get("username") or ""), str(user.get("first_name") or ""), str(user.get("last_name") or ""), str(user.get("language_code") or ""), now, now, 1 if download else 0))
+def safe_record_user(user: dict[str, Any], download: bool = False) -> None:
+    try: record_user(user, download)
+    except sqlite3.Error: logger.exception("DB fail")
+def format_user_time(timestamp: int) -> str: return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-USERS_FILE = "users.json"
-executor = ThreadPoolExecutor(max_workers=2)
-
-USER_RENAME_STATES = {}
-USER_COOLDOWNS = {}
-
-# --- FANCY NUMBERS ---
-FANCY_DIGITS = {"0":"𝟶","1":"𝟷","2":"𝟸","3":"𝟹","4":"𝟺","5":"𝟻","6":"𝟼","7":"𝟽","8":"𝟾","9":"𝟿"}
-def fancy_num(s):
-    s = str(s)
-    out = ""
-    for ch in s:
-        out += FANCY_DIGITS.get(ch, ch)
-    return out
-
-def load_users():
-    if os.path.exists(USERS_FILE):
-        try:
-            with open(USERS_FILE, "r") as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
-
-def save_users(s):
+def is_supported_url(value: str) -> bool:
+    try: parsed=urlparse(value)
+    except ValueError: return False
+    hostname=(parsed.hostname or "").lower().removeprefix("www.")
+    return parsed.scheme in {"http","https"} and any(hostname==h or hostname.endswith(f".{h}") for h in SUPPORTED_HOSTS)
+def is_youtube_url(value: str) -> bool:
+    try: hostname=(urlparse(value).hostname or "").lower().removeprefix("www.")
+    except ValueError: return False
+    return hostname=="youtube.com" or hostname.endswith(".youtube.com") or hostname=="youtu.be"
+def clean_filename(value: str, fallback: str = "audio") -> str:
+    cleaned=re.sub(r"[^\w\s.-]","",value,flags=re.UNICODE); cleaned=re.sub(r"\s+"," ",cleaned).strip(); return cleaned[:100] or fallback
+def get_youtube_id(url: str) -> str | None:
     try:
-        with open(USERS_FILE, "w") as f:
-            json.dump(list(s), f)
-    except Exception:
-        pass
-
-users_set = load_users()
-def add_user(uid):
-    if uid not in users_set:
-        users_set.add(uid)
-        save_users(users_set)
-
-def get_random_emoji():
-    return random.choice(REACTION_EMOJIS)
-
-def human_readable_size(b):
-    if not b: return "0 ᴍʙ"
-    n = ("ᴍʙ", "ᴋʙ", "ᴍʙ", "ɢʙ")
-    i = int(math.floor(math.log(b, 1024))) if b > 0 else 0
-    p = math.pow(1024, i)
-    return f"{round(b/p, 2)} ᴍʙ" if i <= 2 else f"{round(b/p, 2)} ɢʙ"
-
-def get_progress_bar(p):
-    t = 16
-    if p >= 99.5:
-        return "▣" * t
-    c = int((p / 100) * t)
-    c = min(max(c, 0), t - 1)
-    return "▣" * c + "▢" * (t - c)
-
-def format_eta(seconds):
-    if seconds <= 0:
-        return "0 s"
-    return f"{int(seconds)} ꜱ"
-
-def safe_remove(p):
-    try:
-        if p and os.path.exists(p):
-            os.remove(p)
-    except Exception:
-        pass
-    finally:
-        gc.collect()
-
-async def check_join(client, user_id):
-    try:
-        member = await client.get_chat_member(REQUIRED_CHANNEL, user_id)
-        if str(member.status) in ["ChatMemberStatus.MEMBER", "ChatMemberStatus.ADMINISTRATOR", "ChatMemberStatus.OWNER", "member", "administrator", "creator"]:
-            return True
-        return False
-    except Exception:
-        return False
-
-def get_join_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Join channel 💠", url=CHANNEL_URL)],
-        [InlineKeyboardButton("Click to verify ✅", callback_data="check_joined")]
-    ])
-
-def extract_mediafire_link(url):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    for _ in range(3):
-        try:
-            r = requests.get(url, headers=headers, timeout=30)
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                btn = soup.find("a", id="downloadButton") or soup.find("a", class_=re.compile("input|download", re.I))
-                if btn and btn.get("href"):
-                    dlink = btn["href"]
-                    if dlink.startswith("//"): dlink = "https:" + dlink
-                    fname_div = soup.find("div", class_="filename")
-                    fname = fname_div.text.strip() if fname_div else dlink.split("/")[-1].split("?")[0]
-                    try:
-                        h = requests.head(dlink, headers=headers, allow_redirects=True, timeout=20)
-                        fsize = int(h.headers.get("content-length", 0))
-                    except Exception: fsize = 0
-                    return dlink, fsize, fname
-        except Exception:
-            time.sleep(2)
-    return None, None, None
-
-def extract_devuploads_link(url):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    for _ in range(3):
-        try:
-            r = requests.get(url, headers=headers, timeout=30)
-            if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                data = {}
-                for input_tag in soup.find_all("input"):
-                    if input_tag.get("name"):
-                        data[input_tag.get("name")] = input_tag.get("value", "")
-                post_r = requests.post(url, data=data, headers=headers, timeout=30)
-                if post_r.status_code == 200:
-                    post_soup = BeautifulSoup(post_r.text, "html.parser")
-                    download_btn = post_soup.find("a", class_="download-btn") or post_soup.find("a", id="downloadbtn")
-                    if download_btn and download_btn.get("href"):
-                        dlink = download_btn["href"]
-                        fname = dlink.split("/")[-1].split("?")[0]
-                        try:
-                            h = requests.head(dlink, headers=headers, allow_redirects=True, timeout=20)
-                            fsize = int(h.headers.get("content-length", 0))
-                        except Exception: fsize = 0
-                        return dlink, fsize, fname
-        except Exception:
-            time.sleep(2)
-    return None, None, None
-
-app = Client("zexon_url_uploader_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
-
-# --- COOLDOWN HELPER - FANCY ---
-async def start_cooldown_countdown(client, chat_id, user_id, reply_to_message_id=None):
-    try:
-        cool = await client.send_message(chat_id, f"<blockquote><b>ᴄᴏᴏʟᴅᴏᴡɴ ᴘʟᴇᴀꜱᴇ ᴡᴀɪᴛ {fancy_num('2 : 00')} ꜱᴇᴄᴏɴᴅ ᴛʜᴇɴ ꜱᴇɴᴅ ɴᴇxᴛ ʟɪɴᴋ ⚘</b><blockquote>", reply_to_message_id=reply_to_message_id)
-        for sec in range(120, -1, -1):
-            mins = sec // 60
-            secs = sec % 60
-            fancy_time = fancy_num(f"{mins} : {secs:02d}")
-            try:
-                await cool.edit_text(f"<blockquote><b>ᴄᴏᴏʟᴅᴏᴡɴ ᴘʟᴇᴀꜱᴇ ᴡᴀɪᴛ {fancy_time} ꜱᴇᴄᴏɴᴅ ᴛʜᴇɴ ꜱᴇɴᴅ ɴᴇxᴛ ʟɪɴᴋ ⚘</b></blockquote>")
-            except Exception:
-                pass
-            await asyncio.sleep(1)
-        try:
-            await cool.edit_text("ɴᴏᴡ ʏᴏᴜ ᴄᴀɴ ꜱᴇɴᴅ ᴍᴇ ʟɪɴᴋ ☍")
-        except Exception:
-            pass
-    except Exception:
-        pass
-
-async def react_user_message(message):
-    try:
-        emoji = get_random_emoji()
-        await app.send_reaction(chat_id=message.chat.id, message_id=message.id, emoji=types.ReactionEmoji(emoticon=emoji))
-    except Exception:
-        pass
-
-@app.on_message(filters.command("start"))
-async def start_cmd(client, message):
-    add_user(message.from_user.id)
-    await react_user_message(message)
-    if not await check_join(client, message.from_user.id):
-        await message.reply_text("<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🔐</b>", reply_markup=get_join_keyboard(), parse_mode=ParseMode.HTML)
-        return
-    welcome_text = (
-        f"<b>𝐇ᴇʟʟᴏ <code>{message.from_user.first_name}</code></b>\n\n"
-        "<blockquote><b>ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ᴜʀʟ ᴜᴘʟᴏᴀᴅᴇʀ ʙᴏᴛ ⚘</b></blockquote>\n"
-        "<blockquote><i>ᴅᴇᴀʀ, ɪ ᴀᴍ ᴀʟᴍᴏꜱᴛ ᴜʀʟ ᴜᴘʟᴏᴀᴅᴇʀ ʙᴏᴛ ᴡᴇ ᴄᴀɴ ᴅᴏᴡɴʟᴏᴀᴅ ᴍᴇᴅɪᴀ ꜰɪʀᴇ ʟɪɴᴋꜱ ᴀɴᴅ ᴍᴏʀᴇ, ꜱᴇɴᴅ ᴍᴇ ʟɪɴᴋ ᴀɴᴅ ɪ ᴡɪʟʟ ᴜᴘʟᴏᴀᴅ ᴛʜᴇ ꜰɪʟᴇ ꜱᴇᴄᴜʀᴇ ɪɴꜱᴛᴀɴᴛʟʏ.</i></blockquote>\n"
-        "<blockquote><b>ᴘʟᴇᴀꜱᴇ ꜱʜᴀʀᴇ ᴀɴᴅ ɢɪᴠᴇ ꜱᴜᴘᴘᴏʀᴛ ༗</b></blockquote>"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("ᴜᴘᴅᴀᴛᴇꜱ ☼", url="https://t.me/zexon_Bot_updates")],
-        [InlineKeyboardButton("ꜱᴜᴘᴘᴏʀᴛ ♳", url="https://t.me/zexon_music_Bot"), InlineKeyboardButton("ʜᴇʟᴩ ⚦", url="https://t.me/zexon_x")],
-        [InlineKeyboardButton("ᴄʟᴏꜱᴇ", callback_data="bot_close")],
-    ])
-    await message.reply_text(welcome_text, reply_markup=kb, parse_mode=ParseMode.HTML)
-
-@app.on_message(filters.command(["stats", "users_info", "status"]) & filters.user(ADMIN_ID))
-async def stats_cmd(client, message):
-    total_users = len(users_set)
-    txt = (
-        f"<blockquote><b>📊 MY users status</b></blockquote>\n\n"
-        f"<b>Total Users:</b> <code>{total_users}</code>\n"
-        f"<b>Active Tasks:</b> <code>{len(USER_RENAME_STATES)}</code>\n"
-        f"<b>In Cooldown:</b> <code>{len(USER_COOLDOWNS)}</code>\n"
-        f"<b>Storage File:</b> <code>{USERS_FILE}</code>\n"
-        f"<b>Bot:</b> <code>Online ✅</code>"
-    )
-    await message.reply_text(txt, parse_mode=ParseMode.HTML)
-
-@app.on_message(filters.command("broadcast") & filters.user(ADMIN_ID))
-async def broadcast_cmd(client, message):
-    if message.reply_to_message:
-        b_text = message.reply_to_message
-        use_reply = True
-    else:
-        if len(message.command) < 2:
-            await message.reply_text("<b>Usage:</b> /broadcast Your message", parse_mode=ParseMode.HTML)
-            return
-        b_text = " ".join(message.command[1:])
-        use_reply = False
-    sts = await message.reply_text(f"<b>Broadcasting to {len(users_set)} users... ⏳</b>", parse_mode=ParseMode.HTML)
-    ok = 0
-    fail = 0
-    for uid in users_set:
-        try:
-            if use_reply:
-                await b_text.copy(uid)
-            else:
-                await client.send_message(uid, b_text, parse_mode=ParseMode.HTML)
-            ok += 1
-            await asyncio.sleep(0.2)
-        except Exception:
-            fail += 1
-    await sts.edit_text(f"<b>Broadcast Done ✅</b>\nSuccess: <code>{ok}</code>\nFailed: <code>{fail}</code>", parse_mode=ParseMode.HTML)
-
-@app.on_callback_query(filters.regex("check_joined"))
-async def check_joined_cb(client, callback_query):
-    uid = callback_query.from_user.id
-    if await check_join(client, uid):
-        try: await callback_query.message.delete()
-        except Exception: pass
-        await client.send_message(uid, "<b>ᴠᴇʀɪꜰɪᴇᴅ ɴᴏᴡ ᴄᴏɴᴛɪɴᴜᴇ 🎉</b>", parse_mode=ParseMode.HTML)
-    else:
-        await callback_query.answer("𝚈𝙾𝚄 𝙰𝚁𝙴 𝙽𝙾𝚃 𝙹𝙾𝙸𝙽𝙴𝙳 𝙼𝚈 𝙲𝙷𝙰𝙽𝙽𝙴𝙻, 𝙵𝙸𝚁𝚂𝚃 𝙹𝙾𝙸𝙽 𝙲𝙷𝙰𝙽𝙽𝙴𝙻 𝚃𝙷𝙴𝙽 𝙲𝙻𝙸𝙲𝙺 𝚅𝙴𝚁𝙸𝙵𝙸𝙴𝙳 ❌", show_alert=True)
-
-@app.on_callback_query(filters.regex("bot_close"))
-async def close_cb(client, callback_query):
-    try: await callback_query.message.delete()
+        parsed=urlparse(url)
+        hostname=(parsed.hostname or "").lower().removeprefix("www.")
+        if "youtu.be" in hostname: return parsed.path.lstrip("/").split("?")[0].split("&")[0][:11]
+        qs=parse_qs(parsed.query)
+        if "v" in qs: return qs["v"][0][:11]
+        m=re.search(r"/(?:shorts|embed|watch)/([^/?&]+)", parsed.path)
+        if m: return m.group(1)[:11]
     except Exception: pass
+    m = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11}).*", url)
+    return m.group(1) if m else None
+def extract_thumbnail(url: str) -> tuple[str | None, str]:
+    if is_youtube_url(url):
+        vid=get_youtube_id(url)
+        if vid: return f"https://img.youtube.com/vi/{vid}/maxresdefault.jpg", f"YouTube Video {vid}"
+    options={"quiet":True,"no_warnings":True,"skip_download":True,"noplaylist":True,"socket_timeout":DOWNLOAD_TIMEOUT_SECONDS}
+    with YoutubeDL(options) as ydl:
+        info=ydl.extract_info(url, download=False)
+    return info.get("thumbnail"), info.get("title") or "Thumbnail"
 
-@app.on_message(filters.text & ~filters.command(["start", "stats", "users_info", "status", "broadcast"]))
-async def process(client, message):
-    user_id = message.from_user.id
-    text = message.text.strip()
-    local_file = None
+def download_audio(url: str, directory: str) -> tuple[Path, str]:
+    hdr = {"User-Agent": "Mozilla/5.0"}
+    if is_youtube_url(url):
+        video_id = get_youtube_id(url)
+        if not video_id: raise ValueError("invalid_youtube_url")
+        for server in ["https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.adminforge.de"]:
+            try:
+                res = requests.get(f"{server}/streams/{video_id}", headers=hdr, timeout=20)
+                if res.status_code!= 200: continue
+                data = res.json()
+                streams = data.get("audioStreams", [])
+                if not streams: continue
+                title = data.get("title", "audio")[:80]
+                best = sorted(streams, key=lambda x: x.get('bitrate',0), reverse=True)[0]
+                dl_url = best.get("url")
+                if not dl_url: continue
+                safe_name = clean_filename(title, video_id)
+                path = Path(directory) / f"{safe_name}.mp3"
+                with requests.get(dl_url, headers=hdr, stream=True, timeout=60) as dl:
+                    with open(path, 'wb') as f:
+                        for chunk in dl.iter_content(8192): f.write(chunk)
+                if path.stat().st_size > 5000:
+                    return path, title
+            except Exception as e:
+                logger.warning(f"Piped fail {server}: {e}")
 
-    is_rename_reply = user_id in USER_RENAME_STATES
-
-    if not is_rename_reply and user_id in USER_COOLDOWNS and time.time() < USER_COOLDOWNS[user_id]:
-        remaining = int(USER_COOLDOWNS[user_id] - time.time())
-        mins = remaining // 60
-        secs = remaining % 60
-        await message.reply_text(f"<blockquote><b>ᴄᴏᴏʟᴅᴏᴡɴ ᴘʀᴏɢʀᴇꜱꜱ ᴘʟᴇᴀꜱᴇ ᴡᴀɪᴛ {fancy_num(f'{mins} : {secs:02d}')} ꜱᴇᴄᴏɴᴅ ꜰᴏʀ ʜᴇᴀʟᴛʜ ᴛʜᴇɴ ꜱᴇɴᴅ ʏᴏᴜʀ ɴᴇxᴛ ʟɪɴᴋ</b></blockquote>")
-        return
-
-    loop = asyncio.get_running_loop()
-
-    if user_id in USER_RENAME_STATES:
-        link_data = USER_RENAME_STATES.pop(user_id)
-        original_url = link_data["url"]
-        is_mf = link_data["is_mf"]
-        is_dev = link_data["is_dev"]
-        dlink = link_data.get("dlink")
-        fsize = link_data.get("fsize", 0)
-        oname = link_data.get("fname", "downloaded_document.bin")
-        prompt_id = link_data.get("prompt_msg_id")
-        user_msg_id = link_data.get("user_msg_id")
-        chat_id = message.chat.id
-
+    for client_name in ["android", "ios", "mweb", "web"]:
         try:
-            await client.delete_messages(chat_id=chat_id, message_ids=[prompt_id, message.id])
-        except Exception:
-            try: await client.delete_messages(chat_id=chat_id, message_ids=[prompt_id])
-            except: pass
-            try: await client.delete_messages(chat_id=chat_id, message_ids=[message.id])
-            except: pass
-
-        status_msg = await client.send_message(chat_id, "ᴘʀᴏꜱᴇꜱꜱɪɴɢ...⏳", parse_mode=ParseMode.HTML, reply_to_message_id=user_msg_id)
-        await asyncio.sleep(4)
-
-        try:
-            if not dlink:
-                if is_mf:
-                    dlink, fsize, oname = await loop.run_in_executor(executor, extract_mediafire_link, original_url)
-                elif is_dev:
-                    dlink, fsize, oname = await loop.run_in_executor(executor, extract_devuploads_link, original_url)
-                else:
-                    dlink = original_url
-
-            if not dlink:
-                await status_msg.edit_text("The Download Failed ❌", parse_mode=ParseMode.HTML)
-                return
-
-            local_file = f"{user_id}_{int(time.time())}_{oname}"
-            new_name = text
-            if "." not in new_name:
-                ext = os.path.splitext(oname)[1]
-                new_name = new_name + ext
-
-            def dl_file():
-                downloaded = 0
-                start = time.time()
-                last = [0]
-                headers = {"User-Agent": "Mozilla/5.0"}
-                with requests.get(dlink, headers=headers, stream=True, timeout=1200) as r:
-                    r.raise_for_status()
-                    total = int(r.headers.get("content-length", 0)) or fsize or 0
-                    with open(local_file, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=1 * 1024 * 1024):
-                            if not chunk: continue
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            now = time.time()
-                            is_complete = (downloaded >= total and total > 0)
-                            if total > 0 and (now - last[0] > 10.0 or is_complete):
-                                last[0] = now
-                                percent = 100.0 if is_complete else ((downloaded / total) * 100)
-                                speed = downloaded / (now - start + 0.001)
-                                eta = 0 if is_complete else (total - downloaded) / speed if speed > 0 else 0
-                                bar = get_progress_bar(percent)
-                                txt = (
-                                     f"<b><i>𝐌ᴇᴅɪᴀ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ :</i></b>\n\n"
-                                     f"<code>{bar}</code>\n\n"
-                                     f"<blockquote><b>ꜱɪᴢᴇ :</b> {fancy_num(human_readable_size(total))}\n"
-                                     f"<b>ᴅᴏɴᴇ :</b> {fancy_num(human_readable_size(downloaded))}\n"
-                                     f"<b>ꜱᴘᴇᴇᴅ :</b> {fancy_num(human_readable_size(speed))}\n"
-                                     f"<b>ʟᴇꜰᴛ ᴇᴛᴀ :</b> {fancy_num(format_eta(eta))}</blockquote>\n\n"
-                                     f"<blockquote><b>ᴛʜᴀɴᴋꜱ :</b> @URL_Uploadex_Robot</blockquote>"
-                                )
-                                try:
-                                    fut = asyncio.run_coroutine_threadsafe(status_msg.edit_text(txt, parse_mode=ParseMode.HTML), loop)
-                                    fut.result(timeout=3)
-                                except Exception: pass
-
-            await loop.run_in_executor(executor, dl_file)
-            new_file_path = os.path.join(os.path.dirname(local_file) or ".", new_name)
-            os.rename(local_file, new_file_path)
-            await status_msg.edit_text("<b><i>𝐏ʟᴇᴀꜱᴇ ᴡᴀɪᴛ ᴜᴘʟᴏᴀᴅɪɴɢ...</i></b>", parse_mode=ParseMode.HTML)
-            await asyncio.sleep(4)
-            upload_start = [time.time()]
-            last_up = [0]
-
-            async def upload_progress(current, total):
-                now = time.time()
-                is_complete = (current >= total and total > 0)
-                percent = 100.0 if is_complete else ((current / total) * 100 if total > 0 else 0)
-                if not is_complete and (now - last_up[0] < 14.0): return
-                last_up[0] = now
-                speed = current / (now - upload_start[0] + 0.001)
-                eta = 0 if is_complete else ((total - current) / speed if speed > 0 else 0)
-                bar = get_progress_bar(percent)
-                txt = (
-                    f"<b><i>𝐌ᴇᴅɪᴀ ᴜᴘʟᴏᴀᴅɪɴɢ :</i></b>\n\n"
-                    f"<code>{bar}</code>\n\n"
-                    f"<blockquote><b>ꜱɪᴢᴇ :</b> {fancy_num(human_readable_size(total))}\n"
-                    f"<b>ᴅᴏɴᴇ :</b> {fancy_num(human_readable_size(current))}\n"
-                    f"<b>ꜱᴘᴇᴇᴅ :</b> {fancy_num(human_readable_size(speed))}\n"
-                    f"<b>ʟᴇꜰᴛ ᴇᴛᴀ :</b> {fancy_num(format_eta(eta))}</blockquote>\n\n"
-                    f"<blockquote><b>ᴛʜᴀɴᴋꜱ :</b> @URL_Uploadex_Robot</blockquote>"
-                )
-                try: await status_msg.edit_text(txt, parse_mode=ParseMode.HTML)
-                except Exception: pass
-
-            await client.send_document(chat_id=message.chat.id, document=new_file_path, file_name=new_name, progress=upload_progress, force_document=True, reply_to_message_id=user_msg_id)
-            try: await status_msg.delete()
-            except Exception: pass
-            USER_COOLDOWNS[user_id] = time.time() + 120
-            await start_cooldown_countdown(client, chat_id, user_id, reply_to_message_id=user_msg_id)
+            ydl_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": os.path.join(directory, "%(title).80s.%(ext)s"),
+                "noplaylist": True, "restrictfilenames": False, "quiet": True, "no_warnings": True,
+                "socket_timeout": DOWNLOAD_TIMEOUT_SECONDS, "nocheckcertificate": True,
+                "extractor_args": {"youtube": {"player_client": [client_name]}} if is_youtube_url(url) else {},
+                "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+            }
+            with YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                title = info.get("title") or "audio"
+                mp3s = list(Path(directory).glob("*.mp3"))
+                if not mp3s: mp3s = list(Path(directory).glob("*.*"))
+                if mp3s:
+                    audio_path = mp3s[0]
+                    if audio_path.suffix!= ".mp3":
+                        new_path = audio_path.with_suffix(".mp3")
+                        audio_path.rename(new_path)
+                        audio_path = new_path
+                    if audio_path.stat().st_size > MAX_AUDIO_BYTES: raise ValueError("audio_too_large")
+                    return audio_path, title
         except Exception as e:
-            try: await status_msg.edit_text(f"❌ Error: <code>{str(e)[:300]}</code>", parse_mode=ParseMode.HTML)
-            except Exception: pass
-        finally:
-            safe_remove(local_file)
-            if 'new_file_path' in locals():
-                safe_remove(new_file_path)
-            gc.collect()
+            logger.warning(f"yt-dlp {client_name} fail: {e}")
+            continue
+    raise ValueError("this link can't download")
+
+async def telegram_request(client: httpx.AsyncClient, method: str, data: dict[str, Any] | None = None, files: dict[str, Any] | None = None, timeout: float = 40) -> Any:
+    response=await client.post(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data, files=files, timeout=timeout)
+    payload=response.json()
+    if not response.is_success or not payload.get("ok"): raise TelegramAPIError(f"{method}: {payload.get('description')}")
+    return payload.get("result")
+
+class TelegramAPIError(RuntimeError): pass
+
+async def send_chat_action(client: httpx.AsyncClient, chat_id: int, action: str) -> None:
+    try:
+        await telegram_request(client, "sendChatAction", data={"chat_id": str(chat_id), "action": action})
+    except TelegramAPIError:
+        pass
+
+async def send_message(client: httpx.AsyncClient, chat_id: int, text: str, keyboard=None) -> Any:
+    data={"chat_id":str(chat_id),"text":text,"parse_mode":"HTML"}
+    if keyboard: data["reply_markup"]=json.dumps({"inline_keyboard":keyboard},ensure_ascii=False)
+    return await telegram_request(client,"sendMessage",data=data)
+
+async def edit_message(client: httpx.AsyncClient, chat_id: int, message_id: int, text: str, keyboard=None) -> None:
+    data={"chat_id":str(chat_id),"message_id":str(message_id),"text":text,"parse_mode":"HTML"}
+    if keyboard: data["reply_markup"]=json.dumps({"inline_keyboard":keyboard},ensure_ascii=False)
+    try: await telegram_request(client,"editMessageText",data=data)
+    except TelegramAPIError: pass
+
+async def delete_message(client: httpx.AsyncClient, chat_id: int, message_id: int) -> None:
+    try: await telegram_request(client,"deleteMessage",data={"chat_id":str(chat_id),"message_id":str(message_id)})
+    except TelegramAPIError: pass
+
+async def answer_callback(client: httpx.AsyncClient, callback_id: str) -> None:
+    try: await telegram_request(client,"answerCallbackQuery",data={"callback_query_id":callback_id})
+    except TelegramAPIError: pass
+
+async def send_photo(client: httpx.AsyncClient, chat_id: int, photo: str, caption: str = "") -> Any:
+    return await telegram_request(client,"sendPhoto",data={"chat_id":str(chat_id),"photo":photo,"caption":caption[:900] if caption else "","parse_mode":"HTML"})
+
+async def send_audio(client: httpx.AsyncClient, chat_id: int, audio_path: Path, title: str) -> Any:
+    with audio_path.open("rb") as f:
+        return await telegram_request(client,"sendAudio",data={"chat_id":str(chat_id),"title":clean_filename(title),"parse_mode":"HTML"},files={"audio":(f"{clean_filename(title)}.mp3",f,"audio/mpeg")},timeout=75)
+
+def start_keyboard():
+    return [
+        [{"text":"ᴜᴘᴅᴀᴛᴇꜱ","url":"https://t.me/zexon_Bot_updates"},{"text":"ꜱᴜᴘᴘᴏʀᴛ","url":"https://t.me/URL_Save_Bot"}],
+        [{"text":"ᴀʙᴏᴜᴛ","callback_data":"about"},{"text":"ꜱʜᴀʀᴇ","url":"https://t.me/zexon_music_Bot"}],
+        [{"text":"ᴅᴇᴠᴇʟᴏᴘᴇʀ","url":"https://t.me/zexon_x"}],
+        [{"text":"ᴄʟᴏꜱᴇ","callback_data":"close"}]
+    ]
+
+def back_keyboard():
+    return [[{"text":"🔙 ʙᴀᴄᴋ","callback_data":"home"}]]
+
+async def handle_start(client: httpx.AsyncClient, chat_id: int, first_name: str) -> None:
+    await send_chat_action(client, chat_id, "typing")
+    await send_message(client,chat_id,
+        f"<b>𝐇ɪ, {first_name} ✨</b>\n\n"
+        "<b>ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ɪɴꜱᴛᴀɢʀᴀᴍ ꜰᴀᴄᴇʙᴏᴏᴋ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ꜱᴀᴠᴇʀ ʙᴏᴛ\n"
+        "ᴡᴇ ᴄᴀɴ ꜱᴀᴠᴇ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ꜰʀᴏᴍ ʜɪɢʜ ꜱᴏᴄɪᴀʟ ᴍᴇᴅɪᴀ ɴetworks\n"
+        "ɪꜰ ʏᴏᴜ ʀᴇᴀᴅʏ ꜱᴇɴᴅ ᴍᴇ ʟɪɴᴋ ᴀɴᴅ ɢᴇᴛ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ɪɴꜱᴛᴀɴᴛʟʏ.</b>\n\n"
+        "<b>ꜱᴛʏʟɪꜱʜ ᴍᴀɪɴᴛᴇɴᴇᴅ : ᴢᴇxᴏɴ</b>",
+        keyboard=start_keyboard())
+
+async def handle_message(client: httpx.AsyncClient, message: dict[str, Any]) -> None:
+    chat=message.get("chat",{}); chat_id=chat.get("id"); text=(message.get("text") or "").strip()
+    if not isinstance(chat_id,int) or not text: return
+    sender=message.get("from") or {}
+    if isinstance(sender,dict): await asyncio.to_thread(safe_record_user,sender)
+    command=text.split(maxsplit=1)[0].split("@",1)[0].lower()
+    if command=="/start": await handle_start(client,chat_id,(sender.get("first_name") if isinstance(sender,dict) else None) or "दोस्त"); return
+    if not is_supported_url(text):
+        await send_chat_action(client, chat_id, "typing")
+        await send_message(client,chat_id,"<b>𝑫𝒆𝒂𝒓, 𝒔𝒆𝒏𝒅 𝒎𝒆 𝒚𝒐𝒖 𝒕𝒖𝒃𝒆 𝑰𝒏𝒔𝒕𝒂𝒈𝒓𝒂𝒎 𝑭𝒂𝒄𝒆𝒃𝒐𝒐𝒌 𝑳𝒊𝒏𝒌 🔗</b>")
+        return
+    LAST_URLS[chat_id]=text
+    await send_chat_action(client, chat_id, "typing")
+    await send_message(client,chat_id,"<b>𝐒ᴇʟᴇᴄᴛ 𝐅ᴏʀᴍᴀᴛ :</b>\n",keyboard=[[{"text":"𝐀ᴜᴅɪᴏ 🎵","callback_data":"music"},{"text":"𝐓ʜᴜᴍʙɴᴀɪʟ 🖼️","callback_data":"thumb"}]])
+
+async def handle_callback(client: httpx.AsyncClient, callback: dict[str, Any]) -> None:
+    callback_user=callback.get("from") or {}
+    if isinstance(callback_user,dict): await asyncio.to_thread(safe_record_user,callback_user)
+    callback_id=callback.get("id")
+    if isinstance(callback_id,str): await answer_callback(client,callback_id)
+    message=callback.get("message") or {}; chat_id=(message.get("chat") or {}).get("id"); message_id=message.get("message_id"); choice=callback.get("data")
+    if not isinstance(chat_id,int) or not isinstance(message_id,int): return
+
+    if choice=="about":
+        await send_chat_action(client, chat_id, "typing")
+        about_text = (
+            "<b>➻ ᴍʏ ᴀʙᴏᴜᴛ ɪɴꜰᴏʀᴍᴀᴛɪᴏɴ</b>\n"
+            "•  ɴᴀᴍᴇ : ᴢᴇxᴏɴ ᴍᴜꜱɪᴄ ʙᴏᴛ\n"
+            "•  ʜᴏᴍᴇ : ᴘʏᴛʜᴏɴᴀɴʏᴡᴇʀᴇ\n"
+            "• ʟᴀɴɢᴜᴀɢᴇ : ᴘʏᴛʜᴏɴ ᴇɴɢʟɪꜱʜ\n"
+            "•  ꜱᴇʀᴠᴇʀ : ᴘʏᴛʜᴏɴ ᴠᴇʀꜱɪᴏɴ\n\n"
+        )
+        await edit_message(client, chat_id, message_id, about_text, keyboard=back_keyboard())
         return
 
-    add_user(user_id)
-    await react_user_message(message)
-    if not await check_join(client, user_id):
-        await message.reply_text("<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🤨</b>", reply_markup=get_join_keyboard(), parse_mode=ParseMode.HTML)
+    if choice=="help":
+        await send_chat_action(client, chat_id, "typing")
+        help_text = "<b>📖 Help Guide:</b>\n\nSimply send any YouTube, Instagram or Facebook link, then select Audio or Thumbnail!\n\nContact: @zexon_x"
+        await edit_message(client, chat_id, message_id, help_text, keyboard=back_keyboard())
         return
 
-    is_mf = "mediafire.com" in text
-    is_dev = "devuploads.com" in text
-
-    if is_mf or is_dev:
-        proc_msg = await message.reply_text("ᴘʀᴏꜱᴇꜱꜱɪɴɢ...⏳", parse_mode=ParseMode.HTML, reply_to_message_id=message.id)
-        await asyncio.sleep(10)
-        if is_mf:
-            dlink, fsize, fname = await loop.run_in_executor(executor, extract_mediafire_link, text)
-        else:
-            dlink, fsize, fname = await loop.run_in_executor(executor, extract_devuploads_link, text)
-        if not dlink:
-            await proc_msg.edit_text("<b>This Link Expired ❌</b>", parse_mode=ParseMode.HTML)
-            return
-        USER_RENAME_STATES[user_id] = {"url": text, "dlink": dlink, "fsize": fsize, "fname": fname, "is_mf": is_mf, "is_dev": is_dev, "prompt_msg_id": proc_msg.id, "user_msg_id": message.id}
-        txt = f"<blockquote><b>𝐅ɪʟᴇ 𝐍ᴀᴍᴇ :</b> <code>{fname}</code>\n<b>ꜱɪᴢᴇ :</b> <code>{fancy_num(human_readable_size(fsize))}</code></blockquote>\n<blockquote><b>𝐍ᴏᴡ ꜱᴇɴᴅ ᴍᴇ ɴᴇᴡ ɴᴀᴍᴇ ✎</b></blockquote>\n"
-        await proc_msg.edit_text(txt, parse_mode=ParseMode.HTML)
+    if choice=="home":
+        await send_chat_action(client, chat_id, "typing")
+        first_name = callback_user.get("first_name") or "दोस्त"
+        home_text = (
+            f"<b>𝐇ɪ, {first_name} ✨</b>\n\n"
+            "<b>ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ɪɴꜱᴛᴀɢʀᴀᴍ ꜰᴀᴄᴇʙᴏᴏᴋ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ꜱᴀᴠᴇʀ ʙᴏᴛ\n"
+            "ᴡᴇ ᴄᴀɴ ꜱᴀᴠᴇ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ꜰʀᴏᴍ ʜɪɢʜ ꜱᴏᴄɪᴀʟ ᴍᴇᴅɪᴀ ɴᴇᴛᴡᴏʀᴋꜱ\n"
+            "ɪꜰ ʏᴏᴜ ʀᴇᴀᴅʏ ꜱᴇɴᴅ ᴍᴇ ʟɪɴᴋ ᴀɴᴅ ɢᴇᴛ ᴍᴜꜱɪᴄ ᴀɴᴅ ᴛʜᴜᴍʙɴᴀɪʟ ɪɴꜱᴛᴀɴᴛʟʏ.</b>\n\n"
+            "<b>ꜱᴛʏʟɪꜱʜ ᴍᴀɪɴᴛᴇɴᴇᴅ : ᴢᴇxᴏɴ</b>"
+        )
+        await edit_message(client, chat_id, message_id, home_text, keyboard=start_keyboard())
         return
 
-    elif text.startswith("http://") or text.startswith("https://"):
-        proc_msg = await message.reply_text("ᴘʀᴏꜱᴇꜱꜱɪɴɢ...⏳", parse_mode=ParseMode.HTML, reply_to_message_id=message.id)
-        await asyncio.sleep(10)
+    if choice=="close":
+        await delete_message(client, chat_id, message_id)
+        return
+
+    url=LAST_URLS.get(chat_id)
+    if not url: await edit_message(client,chat_id,message_id,"Send supported Link 🔗"); return
+
+    if choice=="thumb":
+        await send_chat_action(client, chat_id, "typing")
+        await edit_message(client,chat_id,message_id,"<i>Downloading...⏳</i>")
         try:
-            head_r = requests.head(text, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True, timeout=20)
-            fsize = int(head_r.headers.get("content-length", 0))
-            fname = text.split("/")[-1].split("?")[0] or "file.bin"
-            USER_RENAME_STATES[user_id] = {"url": text, "dlink": text, "fsize": fsize, "fname": fname, "is_mf": False, "is_dev": False, "prompt_msg_id": proc_msg.id, "user_msg_id": message.id}
-            txt = f"<blockquote><b>𝐅ɪʟᴇ 𝐍ᴀᴍᴇ :</b> <code>{fname}</code>\n<b>ꜱɪᴢᴇ :</b> <code>{fancy_num(human_readable_size(fsize))}</code></blockquote>\n<blockquote><b>𝐍ᴏᴡ ꜱᴇɴᴅ ᴍᴇ ɴᴇᴡ ɴᴀᴍᴇ ✎</b></blockquote>\n"
-            await proc_msg.edit_text(txt, parse_mode=ParseMode.HTML)
+            thumbnail,title=await asyncio.to_thread(extract_thumbnail,url)
+            if not thumbnail: raise ValueError("thumbnail_missing")
+            await send_chat_action(client, chat_id, "upload_photo")
+            await send_photo(client,chat_id,thumbnail,"")
+            if isinstance(callback_user,dict): await asyncio.to_thread(safe_record_user,callback_user,True)
+            await delete_message(client,chat_id,message_id)
         except Exception:
-            await proc_msg.edit_text("<b>Invalid Link ❌</b>", parse_mode=ParseMode.HTML)
+            logger.exception("Thumb fail"); await edit_message(client,chat_id,message_id,"<b>download Failed!</b>")
         return
 
-if __name__ == "__main__":
-    print("URL Uploader Bot Starting")
-    app.run()
+    if choice!="music": return
+    await send_chat_action(client, chat_id, "typing")
+    await edit_message(client,chat_id,message_id,"<i>Downloading...⏳</i>")
+    try:
+        with tempfile.TemporaryDirectory(prefix="zexon-") as directory:
+            audio_path,title=await asyncio.to_thread(download_audio,url,directory)
+            await send_chat_action(client, chat_id, "upload_audio")
+            await send_audio(client,chat_id,audio_path,title)
+            if isinstance(callback_user,dict): await asyncio.to_thread(safe_record_user,callback_user,True)
+        await delete_message(client,chat_id,message_id)
+    except ValueError as error:
+        msg="this audio Telegram size limit For Big" if str(error)=="audio_too_large" else "<b>Audio Download Failed ❌</b>"
+        await edit_message(client,chat_id,message_id,msg)
+    except Exception:
+        logger.exception("Audio fail"); await edit_message(client,chat_id,message_id,"<b>Audio download Failed send Link public content</b>")
+
+async def handle_update(client: httpx.AsyncClient, update: dict[str, Any]) -> None:
+    if isinstance(update.get("message"),dict): await handle_message(client,update["message"])
+    elif isinstance(update.get("callback_query"),dict): await handle_callback(client,update["callback_query"])
+
+async def poll_updates() -> None:
+    offset=0
+    async with httpx.AsyncClient() as client:
+        bot=await telegram_request(client,"getMe"); logger.info("Started as @%s",bot.get("username","unknown"))
+        await telegram_request(client,"deleteWebhook",data={"drop_pending_updates":"false"})
+        while True:
+            try:
+                updates=await telegram_request(client,"getUpdates",data={"offset":str(offset),"timeout":"25","allowed_updates":json.dumps(["message","callback_query"])},timeout=35)
+                for update in updates or []:
+                    offset=max(offset,int(update["update_id"])+1); await handle_update(client,update)
+            except Exception:
+                logger.exception("Polling fail"); await asyncio.sleep(3)
+
+def main() -> None:
+    if not TOKEN or "BOT TOKEN" in TOKEN: raise SystemExit("BOT_TOKEN env missing")
+    init_user_store(); asyncio.run(poll_updates())
+
+if __name__=="__main__": main()
