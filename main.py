@@ -7,7 +7,7 @@ from urllib.parse import urlparse, parse_qs
 import httpx
 from yt_dlp import YoutubeDL
 
-TOKEN = "8986816218:AAEjCRVmgUuyyMi7rRLm5ZJbFmvcldmp56s"
+TOKEN = "BOT TOKEN"
 MAX_AUDIO_BYTES = 49_000_000
 DOWNLOAD_TIMEOUT_SECONDS = 45
 USER_DB_PATH = Path(os.environ.get("USER_DB_PATH", "bot_users.sqlite3"))
