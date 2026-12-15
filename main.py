@@ -1,3 +1,8 @@
+import asyncio
+# Python 3.13 ke liye purane mega.py ka fix
+if not hasattr(asyncio, 'coroutine'):
+    asyncio.coroutine = lambda f: f
+
 import os
 import logging
 from telegram import Update
