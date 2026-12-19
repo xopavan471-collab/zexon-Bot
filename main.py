@@ -12,7 +12,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 
-BOT_TOKEN = "8975821926:AAHT9o1zKveOewvGdynjdea1hpa5ulDMwQ0"
+BOT_TOKEN = "BOT TOKEN"
 
 # Combined Welcome + User Info Text Generator
 async def build_combined_post(user, context):
