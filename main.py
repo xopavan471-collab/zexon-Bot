@@ -1,7 +1,7 @@
 # =====================================
 # 👇 YAHAN APNA DETAIL DALO BHAI 👇
 # =====================================
-BOT_TOKEN = "9034120833:AAGunGxwXM5epRB4aadEkcPrMN9K9MYZzCw"
+BOT_TOKEN = "BOT TOKEN"
 BOT_USERNAME = "@Pinterest_Savex_Bot"
 OWNER_ID = 8562470788
 OWNER_USERNAME = "@zexon_x"
