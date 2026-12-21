@@ -1,8 +1,5 @@
-pyTelegramBotAPI
+pyrogram
+pyrofork
+tgcrypto
 requests
-Pillow
 beautifulsoup4
-yt-dlp
-aiohttp
-lxml
-Flask
