@@ -1,7 +1,23 @@
+import threading
+from flask import Flask
+import os
+
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot is Alive!"
+
+def run_flask():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
+threading.Thread(target=run_flask, daemon=True).start()
+
 # =====================================
 # 👇 YAHAN APNA DETAIL DALO BHAI 👇
 # =====================================
-BOT_TOKEN = "BOT TOKEN"
+BOT_TOKEN = "9034120833:AAGunGxwXM5epRB4aadEkcPrMN9K9MYZzCw"
 BOT_USERNAME = "@Pinterest_Savex_Bot"
 OWNER_ID = 8562470788
 OWNER_USERNAME = "@zexon_x"
