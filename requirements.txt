@@ -1,5 +1,4 @@
-pyrogram>=2.0.106
-pyrofork
-tgcrypto
-requests
-beautifulsoup4
+pyTelegramBotAPI==4.14.0
+requests==2.31.0
+beautifulsoup4==4.12.2
+yt-dlp==2024.10.7
