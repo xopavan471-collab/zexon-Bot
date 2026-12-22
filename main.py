@@ -10,18 +10,50 @@ from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji
 from pyrogram.raw import types
 import requests
 
 # --- CONFIG ---
-API_ID = "33208732"
+API_ID = 33208732
 API_HASH = "28626a3063a8161fc374ce904093c4e0"
 BOT_TOKEN = "9221587752:AAFjdUnvLV6Trqi5prPYyiBUlvAmEewajog"
 ADMIN_ID = 8562470788
 
 REQUIRED_CHANNEL = -1004334558910
 CHANNEL_URL = "https://t.me/zexon_Bot_updates"
+
+# ---------- COLOUR WALA JUGAAD - FIXED ----------
+def send_colour_start(chat_id, text, reply_to_message_id=None):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    keyboard = {
+        "inline_keyboard": [
+            [{"text": "ᴜᴘᴅᴀᴛᴇꜱ ☼", "url": "https://t.me/zexon_Bot_updates", "style": "success"}],
+            [
+                {"text": "ꜱᴜᴘᴘᴏʀᴛ ♳", "url": "https://t.me/zexon_music_Bot", "style": "primary"},
+                {"text": "ʜᴇʟᴩ ⚦", "url": "https://t.me/zexon_x", "style": "primary"}
+            ],
+            [{"text": "ᴄʟᴏꜱᴇ", "callback_data": "bot_close", "style": "danger"}]
+        ]
+    }
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "reply_markup": keyboard}
+    # YEHI FIX HAI - WELCOME AB REPLY ME JAYEGA
+    if reply_to_message_id:
+        payload["reply_parameters"] = {"message_id": reply_to_message_id}
+    requests.post(url, json=payload)
+
+def send_colour_join(chat_id, text, reply_to_message_id=None):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    keyboard = {
+        "inline_keyboard": [
+            [{"text": "Join channel 💠", "url": CHANNEL_URL, "style": "success"}],
+            [{"text": "Click to verify ✅", "callback_data": "check_joined", "style": "primary"}]
+        ]
+    }
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "reply_markup": keyboard}
+    if reply_to_message_id:
+        payload["reply_parameters"] = {"message_id": reply_to_message_id}
+    requests.post(url, json=payload)
 
 REACTION_EMOJIS = ["🎉", "🥺", "😅", "⚡", "😊", "🙏", "🔥", "😍", "😘", "😐", "😌", "😃", "😂", "😭", "🙃", "🤭", "🤨", "😈", "👻", "👍"]
 
@@ -31,7 +63,6 @@ executor = ThreadPoolExecutor(max_workers=2)
 USER_RENAME_STATES = {}
 USER_COOLDOWNS = {}
 
-# --- FANCY NUMBERS ---
 FANCY_DIGITS = {"0":"𝟶","1":"𝟷","2":"𝟸","3":"𝟹","4":"𝟺","5":"𝟻","6":"𝟼","7":"𝟽","8":"𝟾","9":"𝟿"}
 def fancy_num(s):
     s = str(s)
@@ -160,7 +191,6 @@ def extract_devuploads_link(url):
 
 app = Client("zexon_url_uploader_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
-# --- COOLDOWN HELPER - FANCY ---
 async def start_cooldown_countdown(client, chat_id, user_id, reply_to_message_id=None):
     try:
         cool = await client.send_message(chat_id, f"<blockquote><b>ᴄᴏᴏʟᴅᴏᴡɴ ᴘʟᴇᴀꜱᴇ ᴡᴀɪᴛ {fancy_num('2 : 00')} ꜱᴇᴄᴏɴᴅ ᴛʜᴇɴ ꜱᴇɴᴅ ɴᴇxᴛ ʟɪɴᴋ ⚘</b><blockquote>", reply_to_message_id=reply_to_message_id)
@@ -180,26 +210,35 @@ async def start_cooldown_countdown(client, chat_id, user_id, reply_to_message_id
     except Exception:
         pass
 
-async def react_user_message(message):
+# ---------- REACTION FIX - YEHI ASLI FIX HAI ----------
+async def react_user_message(client, message):
     try:
         emoji = get_random_emoji()
-        await message.react(emoji)
-    except Exception:
+        # Purana send_reaction hataya, ab sahi wala
+        await client.set_message_reaction(
+            chat_id=message.chat.id,
+            message_id=message.id,
+            reaction=[ReactionTypeEmoji(emoji=emoji)]
+        )
+    except Exception as e:
+        # Agar private me fail ho to direct API se try karo
         try:
-            await app.send_reaction(
-                chat_id=message.chat.id,
-                message_id=message.id,
-                reaction=types.ReactionEmoji(emoticon=emoji)
-            )
+            url = f"https://api.telegram.org/bot{BOT_TOKEN}/setMessageReaction"
+            requests.post(url, json={
+                "chat_id": message.chat.id,
+                "message_id": message.id,
+                "reaction": [{"type": "emoji", "emoji": get_random_emoji()}],
+                "is_big": False
+            })
         except Exception:
             pass
 
 @app.on_message(filters.command("start"))
 async def start_cmd(client, message):
     add_user(message.from_user.id)
-    await react_user_message(message)
+    await react_user_message(client, message)
     if not await check_join(client, message.from_user.id):
-        await message.reply_text("<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🔐</b>", reply_markup=get_join_keyboard(), parse_mode=ParseMode.HTML, reply_to_message_id=message.id)
+        send_colour_join(message.chat.id, "<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🔐</b>", reply_to_message_id=message.id)
         return
     welcome_text = (
         f"<b>𝙷ᴇʟʟᴏ <code>{message.from_user.first_name}</code></b>\n\n"
@@ -207,18 +246,8 @@ async def start_cmd(client, message):
         "<blockquote><i>ᴅᴇᴀʀ, ɪ ᴀᴍ ᴀʟᴍᴏꜱᴛ ᴜʀʟ ᴜᴘʟᴏᴀᴅᴇʀ ʙᴏᴛ ᴡᴇ ᴄᴀɴ ᴅᴏᴡɴʟᴏᴀᴅ ᴍᴇᴅɪᴀ ꜰɪʀᴇ ʟɪɴᴋꜱ ᴀɴᴅ ᴍᴏʀᴇ, ꜱᴇɴᴅ ᴍᴇ ʟɪɴᴋ ᴀɴᴅ ɪ ᴡɪʟʟ ᴜᴘʟᴏᴀᴅ ᴛʜᴇ ꜰɪʟᴇ ꜱᴇᴄᴜʀᴇ ɪɴꜱᴛᴀɴᴛʟʏ.</i></blockquote>\n"
         "<blockquote><b>ᴘʟᴇᴀꜱᴇ ꜱʜᴀʀᴇ ᴀɴᴅ ɢɪᴠᴇ ꜱᴜᴘᴘᴏʀᴛ ༗</b></blockquote>"
     )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("ᴜᴘᴅᴀᴛᴇꜱ ☼", url="https://t.me/zexon_Bot_updates")],
-        [InlineKeyboardButton("ꜱᴜᴘᴘᴏʀᴛ ♳", url="https://t.me/zexon_music_Bot"), InlineKeyboardButton("ʜᴇʟᴩ ⚦", url="https://t.me/zexon_x")],
-        [InlineKeyboardButton("ᴄʟᴏꜱᴇ", callback_data="bot_close")],
-    ])
-    await client.send_message(
-        chat_id=message.chat.id,
-        text=welcome_text,
-        reply_markup=kb,
-        parse_mode=ParseMode.HTML,
-        reply_to_message_id=message.id
-    )
+    # YEHI WELCOME REPLY FIX HAI
+    send_colour_start(message.chat.id, welcome_text, reply_to_message_id=message.id)
 
 @app.on_message(filters.command(["stats", "users_info", "status"]) & filters.user(ADMIN_ID))
 async def stats_cmd(client, message):
@@ -279,18 +308,14 @@ async def process(client, message):
     user_id = message.from_user.id
     text = message.text.strip()
     local_file = None
-
     is_rename_reply = user_id in USER_RENAME_STATES
-
     if not is_rename_reply and user_id in USER_COOLDOWNS and time.time() < USER_COOLDOWNS[user_id]:
         remaining = int(USER_COOLDOWNS[user_id] - time.time())
         mins = remaining // 60
         secs = remaining % 60
         await message.reply_text(f"<blockquote><b>ᴄᴏᴏʟᴅᴏᴡɴ ᴘʀᴏɢʀᴇꜱꜱ ᴘʟᴇᴀꜱᴇ ᴡᴀɪᴛ {fancy_num(f'{mins} : {secs:02d}')} ꜱᴇᴄᴏɴᴅ ꜰᴏʀ ʜᴇᴀʟᴛʜ ᴛʜᴇɴ ꜱᴇɴᴅ ʏᴏᴜʀ ɴᴇxᴛ ʟɪɴᴋ</b></blockquote>")
         return
-
     loop = asyncio.get_running_loop()
-
     if user_id in USER_RENAME_STATES:
         link_data = USER_RENAME_STATES.pop(user_id)
         original_url = link_data["url"]
@@ -302,7 +327,6 @@ async def process(client, message):
         prompt_id = link_data.get("prompt_msg_id")
         user_msg_id = link_data.get("user_msg_id")
         chat_id = message.chat.id
-
         try:
             await client.delete_messages(chat_id=chat_id, message_ids=[prompt_id, message.id])
         except Exception:
@@ -310,10 +334,8 @@ async def process(client, message):
             except: pass
             try: await client.delete_messages(chat_id=chat_id, message_ids=[message.id])
             except: pass
-
         status_msg = await client.send_message(chat_id, "ᴘʀᴏꜱᴇꜱꜱɪɴɢ...⏳", parse_mode=ParseMode.HTML, reply_to_message_id=user_msg_id)
         await asyncio.sleep(4)
-
         try:
             if not dlink:
                 if is_mf:
@@ -322,17 +344,14 @@ async def process(client, message):
                     dlink, fsize, oname = await loop.run_in_executor(executor, extract_devuploads_link, original_url)
                 else:
                     dlink = original_url
-
             if not dlink:
                 await status_msg.edit_text("The Download Failed ❌", parse_mode=ParseMode.HTML)
                 return
-
             local_file = f"{user_id}_{int(time.time())}_{oname}"
             new_name = text
             if "." not in new_name:
                 ext = os.path.splitext(oname)[1]
                 new_name = new_name + ext
-
             def dl_file():
                 downloaded = 0
                 start = time.time()
@@ -367,7 +386,6 @@ async def process(client, message):
                                     fut = asyncio.run_coroutine_threadsafe(status_msg.edit_text(txt, parse_mode=ParseMode.HTML), loop)
                                     fut.result(timeout=3)
                                 except Exception: pass
-
             await loop.run_in_executor(executor, dl_file)
             new_file_path = os.path.join(os.path.dirname(local_file) or ".", new_name)
             os.rename(local_file, new_file_path)
@@ -375,7 +393,6 @@ async def process(client, message):
             await asyncio.sleep(4)
             upload_start = [time.time()]
             last_up = [0]
-
             async def upload_progress(current, total):
                 now = time.time()
                 is_complete = (current >= total and total > 0)
@@ -396,7 +413,6 @@ async def process(client, message):
                 )
                 try: await status_msg.edit_text(txt, parse_mode=ParseMode.HTML)
                 except Exception: pass
-
             await client.send_document(chat_id=message.chat.id, document=new_file_path, file_name=new_name, progress=upload_progress, force_document=True, reply_to_message_id=user_msg_id)
             try: await status_msg.delete()
             except Exception: pass
@@ -411,13 +427,11 @@ async def process(client, message):
                 safe_remove(new_file_path)
             gc.collect()
         return
-
     add_user(user_id)
-    await react_user_message(message)
+    await react_user_message(client, message)
     if not await check_join(client, user_id):
-        await message.reply_text("<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🤨</b>", reply_markup=get_join_keyboard(), parse_mode=ParseMode.HTML)
+        send_colour_join(message.chat.id, "<b>ᴅᴇᴀʀ, ꜰɪʀꜱᴛ ᴊᴏɪɴ ᴍʏ ᴄʜᴀɴɴᴇʟ ᴛʜᴇɴ ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴜᴛᴛᴏɴ ᴛᴏ ᴄᴏɴᴛɪɴᴜᴇ 🤨</b>", reply_to_message_id=message.id)
         return
-
     is_mf = "mediafire.com" in text
     is_dev = "devuploads.com" in text
 
