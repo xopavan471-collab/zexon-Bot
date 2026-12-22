@@ -436,7 +436,7 @@ async def process(client, message):
         await proc_msg.edit_text(txt, parse_mode=ParseMode.HTML)
         return
 
-        elif text.startswith("http://") or text.startswith("https://"):
+    if text.startswith("http://") or text.startswith("https://"):
         proc_msg = await message.reply_text("ᴘʀᴏꜱᴇꜱꜱɪɴɢ...⏳", parse_mode=ParseMode.HTML, reply_to_message_id=message.id)
         await asyncio.sleep(10)
         try:
