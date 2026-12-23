@@ -15,7 +15,7 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = "8601586855:AAHu95CIkKk4FJ7IkKG_FSiDISWYjdDiJDI"
+BOT_TOKEN = "BOT TOKEN"
 BYPASS_API_URL = "https://api.apiverve.com/v1/urlunshortener"
 BYPASS_API_KEY = "apv_cfb9b533-5d3c-4af3-893e-63ea3d287f81"
 
