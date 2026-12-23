@@ -1,5 +1,3 @@
-pyrogram
-pyrofork
-tgcrypto
-requests
-beautifulsoup4
+python-telegram-bot>=21.0
+aiohttp>=3.9.0
+beautifulsoup4>=4.12.0
